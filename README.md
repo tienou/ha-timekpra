@@ -175,13 +175,20 @@ data:
 - `sudo` authentifié par mot de passe (`sudo -S`) ou sans mot de passe (`sudo -n` / `NOPASSWD`)
 - **Fallback VPN** : si l'IP locale est injoignable et une IP VPN est configurée, la connexion est tentée automatiquement sur l'IP VPN
 - Lecture de la config depuis `/var/lib/timekpr/config/timekpr.{user}.conf`
-- Temps utilisé / restant lus via `timekpra --userinfo` (valeurs de Timekpr, ajustements manuels compris ; repli sur le fichier `/var/lib/timekpr/work/{user}.time` si la commande n'est pas disponible)
+- Temps utilisé et restant lus en direct via `timekpra --userinfort`, ajustements manuels compris. Repli sur `--userinfo` puis sur le fichier de suivi si nécessaire.
 - Écriture via la CLI `timekpra` (ex: `timekpra --settimelimits`)
 - Rafraîchissement toutes les 5 minutes, sur une seule connexion SSH ; délais d'attente de 15 s (connexion) et 30 s (commande) pour ne jamais bloquer Home Assistant
 - File d'attente persistante pour les commandes quand la machine cible est hors ligne
 - Vérification du code retour : une commande qui échoue sur la machine (mauvais mot de passe sudo, règle NOPASSWD manquante, erreur `timekpra`…) est journalisée et signalée via « Modifications en attente » au lieu d'être silencieusement ignorée
 
 ## Historique
+
+### v1.25.1
+
+- Le statut « En ligne » reste correct quand le PC répond en SSH mais que la lecture du fichier de réglages échoue. La lecture directe du temps reste possible si Timekpr répond.
+- Le temps restant est lu en direct quand l'enfant est connecté, actualisé après l'envoi réussi d'une limite quotidienne et masqué pendant une coupure SSH.
+- Une commande refusée reste en attente, y compris si elle échoue lors d'une nouvelle tentative. Le journal affiche aussi les diagnostics que Timekpr écrit sur la sortie standard.
+- La recherche des fichiers fonctionne avec une règle sudo limitée à `test`, sans nécessiter un shell administrateur.
 
 ### v1.25.0
 

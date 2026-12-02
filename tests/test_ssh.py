@@ -6,7 +6,7 @@ import asyncio
 import pytest
 
 from conftest import load
-from test_timekpr_data import USERINFO_LOGGED_OUT
+from test_timekpr_data import USERINFO_LOGGED_IN, USERINFO_LOGGED_OUT
 
 ssh_mod = load("ssh")
 TimekpraSSH = ssh_mod.TimekpraSSH
@@ -72,12 +72,16 @@ class _Done:
         return ""
 
 
-def _proc_conn():
+def _proc_conn(exit_code=0, output=""):
+    class Output(_Done):
+        async def read(self):
+            return output
+
     class Proc:
         stdin = _Stdin()
-        stdout = _Done()
+        stdout = Output()
         stderr = _Done()
-        returncode = 0
+        returncode = exit_code
 
         async def wait_closed(self):
             return None
@@ -106,6 +110,18 @@ def test_no_stdin_password_without_sudo():
     conn, proc = _proc_conn()
     run(ssh._run_on_conn(conn, "echo ok", False))
     assert proc.stdin.data == ""
+
+
+def test_command_error_keeps_diagnostic_printed_to_stdout():
+    conn, _ = _proc_conn(exit_code=1, output="Not enough time limits\n")
+    with pytest.raises(ssh_mod.TimekpraCommandError, match="Not enough time limits"):
+        run(make()._run_on_conn(conn, "timekpra --settimelimits", True))
+
+
+def test_command_without_exit_status_is_not_confirmed():
+    conn, _ = _proc_conn(exit_code=None)
+    with pytest.raises(ssh_mod.asyncssh.ConnectionLost):
+        run(make()._run_on_conn(conn, "timekpra --settimelimits", True))
 
 
 def test_set_allowed_hours_command_and_validation():
@@ -140,11 +156,33 @@ def test_set_allowed_days_filters_values():
     assert rec.commands[0][0] == "sudo -n timekpra --setalloweddays 'camille' '1;7'"
 
 
-def test_get_user_info():
+def test_get_user_info_prefers_live_time():
     ssh = make()
-    rec = Recorder(ssh, output=USERINFO_LOGGED_OUT)
+    rec = Recorder(ssh, output=USERINFO_LOGGED_IN)
     info = run(ssh.get_user_info("camille"))
-    assert rec.commands == [("sudo -n timekpra --userinfo 'camille'", True)]
+    assert rec.commands == [("sudo -n timekpra --userinfort 'camille'", True)]
+    assert info["ACTUAL_TIME_LEFT_DAY"] == "9000"
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_get_user_info_falls_back_to_saved_time(unsupported):
+    ssh = make()
+    commands = []
+
+    async def execute(command, check=False):
+        commands.append((command, check))
+        if "--userinfort" in command:
+            if unsupported:
+                raise ssh_mod.TimekpraCommandError(1, "Unknown option")
+            return ""
+        return USERINFO_LOGGED_OUT
+
+    ssh.execute = execute
+    info = run(ssh.get_user_info("camille"))
+    assert commands == [
+        ("sudo -n timekpra --userinfort 'camille'", True),
+        ("sudo -n timekpra --userinfo 'camille'", True),
+    ]
     assert info["TIME_LEFT_DAY"] == "9600"
     Recorder(ssh, output="")
     assert run(ssh.get_user_info("camille")) is None
@@ -153,7 +191,7 @@ def test_get_user_info():
 def test_get_config_failed_or_empty_read_is_not_a_config():
     ssh = make()
     ssh._config_path = "/var/lib/timekpr/config/timekpr.camille.conf"
-    Recorder(ssh, exc=ssh_mod.TimekpraCommandError("exit 1: sudo: a password is required"))
+    Recorder(ssh, exc=ssh_mod.TimekpraCommandError(1, "sudo: a password is required"))
     assert run(ssh.get_config("camille")) is None
     assert ssh._config_path is None  # re-located next time
 
@@ -178,9 +216,17 @@ def test_found_path_is_shell_quoted():
 
 def test_find_fallback_uses_exact_names():
     ssh = make()
-    rec = Recorder(ssh, output="")
+    commands = []
+
+    async def execute(command, check=False):
+        commands.append(command)
+        if command.startswith("sudo -n test"):
+            raise ssh_mod.TimekpraCommandError(1, "")
+        return ""
+
+    ssh.execute = execute
     run(ssh._find_path("ana", ssh_mod.TIME_PATHS))
-    find_cmd = rec.commands[-1][0]
+    find_cmd = commands[-1]
     assert "-name 'ana.time'" in find_cmd
     assert "-name '*.ana.time'" in find_cmd
     assert "*ana*" not in find_cmd  # would also match "anabelle"
@@ -298,17 +344,18 @@ def test_refused_sudo_is_not_file_not_found():
     """A wrong sudo password used to look like 'file missing' (machine shown
     offline + filesystem search every 5 minutes)."""
     ssh = make()
-    rec = Recorder(ssh, exc=ssh_mod.TimekpraCommandError("exit 1: sudo: incorrect password"))
+    rec = Recorder(ssh, exc=ssh_mod.TimekpraCommandError(1, "sudo: incorrect password"))
     with pytest.raises(ssh_mod.TimekpraCommandError):
         run(ssh._find_path("camille", ssh_mod.CONFIG_PATHS))
     assert len(rec.commands) == 1 and rec.commands[0][1] is True
 
 
-def test_find_path_reads_found_marker():
+def test_find_path_uses_sudo_test_directly():
     ssh = make()
-    Recorder(ssh, output="found\n")
+    rec = Recorder(ssh)
     path = run(ssh._find_path("camille", ssh_mod.CONFIG_PATHS))
     assert path == "/var/lib/timekpr/config/timekpr.camille.conf"
+    assert rec.commands == [(f"sudo -n test -f {path}", True)]
 
 
 def test_connect_kwargs_keepalive():

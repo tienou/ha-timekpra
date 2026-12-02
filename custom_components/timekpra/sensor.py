@@ -80,15 +80,20 @@ class TimekpraTimeRemainingSensor(TimekpraEntity, SensorEntity):
 
     @property
     def native_value(self) -> int | None:
-        seconds = self.coordinator.data.get("time_remaining")
+        seconds = self._live_seconds
         if seconds is not None:
             return seconds // 60
         return None
 
     @property
+    def _live_seconds(self) -> int | None:
+        data = self.coordinator.data
+        return data.get("time_remaining") if data.get("online") else None
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         attrs: dict[str, Any] = {}
-        seconds = self.coordinator.data.get("time_remaining")
+        seconds = self._live_seconds
         if seconds is not None:
             h, remainder = divmod(seconds, 3600)
             m = remainder // 60
