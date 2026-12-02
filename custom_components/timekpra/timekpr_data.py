@@ -12,10 +12,10 @@ sources, ``server/user/userdata.py`` and ``server/config/configprocessor.py``):
 * Time left today = today's limit - ``TIME_SPENT_BALANCE``. The balance is the
   time spent **including manual adjustments** (``timekpra --settimeleft``
   bonus / penalty); ``TIME_SPENT_DAY`` is the raw usage only.
-* ``timekpra --userinfo`` prints ``KEY: value`` lines. ``TIME_LEFT_DAY`` is
+* The Timekpr CLI prints ``KEY: value`` lines. ``TIME_LEFT_DAY`` is
   computed by the daemon from the saved state (balance + allowed hours, after
   resetting stale day counters); ``ACTUAL_TIME_LEFT_DAY`` is the live value,
-  only present while the user is logged in.
+  available via ``--userinfort`` while the user is logged in.
 """
 from __future__ import annotations
 
@@ -227,7 +227,7 @@ def is_valid_config(raw: dict[str, str] | None) -> bool:
 
 
 def parse_userinfo(raw: str) -> dict[str, str]:
-    """Parse ``timekpra --userinfo`` output (``KEY: value`` lines)."""
+    """Parse Timekpr CLI output (``KEY: value`` lines)."""
     info: dict[str, str] = {}
     for line in raw.splitlines():
         m = _USERINFO_RE.match(line.strip())
@@ -260,7 +260,7 @@ def _cap_by_period_limits(
 
 
 def time_values_from_userinfo(info: dict[str, str]) -> dict[str, Any]:
-    """Time values from ``timekpra --userinfo`` (Timekpr's own numbers).
+    """Time values from the Timekpr CLI (the daemon's own numbers).
 
     ``time_remaining`` is only returned when Timekpr provides it, so the
     caller can fall back to the control file otherwise.

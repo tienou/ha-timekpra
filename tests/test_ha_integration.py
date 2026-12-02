@@ -150,6 +150,72 @@ async def test_setup_reads_machine(hass, fake_ssh):
     assert coord.data["daily_limits"] == [90] * 7
 
 
+async def test_connected_machine_can_report_time_without_config(hass, fake_ssh):
+    from custom_components.timekpra.ssh import TimekpraCommandError
+
+    entry, ssh = await _setup(hass)
+    coord = entry.runtime_data.coordinator
+    ssh.left = 3000
+    with patch.object(
+        ssh, "get_config", side_effect=TimekpraCommandError(1, "sudo denied")
+    ):
+        await coord.async_refresh()
+
+    assert coord.data["online"] is True
+    assert coord.data["daily_limits"] == [90] * 7
+    assert coord.data["time_remaining"] == 3000
+
+
+async def test_failed_queued_daily_limit_retries_on_next_refresh(hass, fake_ssh):
+    from custom_components.timekpra.ssh import TimekpraCommandError
+
+    entry, ssh = await _setup(hass)
+    coord = entry.runtime_data.coordinator
+    limits = [90, 90, 180, 90, 90, 90, 90]
+    with patch.object(
+        ssh, "set_time_limits",
+        side_effect=TimekpraCommandError(1, "rejected"), create=True,
+    ):
+        assert await coord.async_apply("set_time_limits", limits) is False
+        await coord.async_refresh()
+
+    assert coord.pending_count == 1
+    await coord.async_refresh()
+    assert coord.pending_count == 0
+    assert ("set_time_limits", limits) in ssh.calls
+
+
+async def test_offline_remaining_sensor_hides_stale_time(hass, fake_ssh):
+    entry, ssh = await _setup(hass)
+    coord = entry.runtime_data.coordinator
+    sensor = next(
+        s.entity_id for s in hass.states.async_all("sensor")
+        if s.attributes.get("seconds") == 3600
+    )
+    assert hass.states.get(sensor).state == "60"
+    ssh.online = False
+    await coord.async_refresh()
+
+    assert hass.states.get(sensor).state == "unknown"
+    assert "seconds" not in hass.states.get(sensor).attributes
+
+
+async def test_daily_limit_change_refreshes_remaining_time(hass, fake_ssh):
+    entry, ssh = await _setup(hass)
+    coord = entry.runtime_data.coordinator
+    wednesday = next(
+        s.entity_id for s in hass.states.async_all("number")
+        if "wednesday" in s.entity_id or "mercredi" in s.entity_id
+    )
+    ssh.left = 6000
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": wednesday, "value": 180}, blocking=True
+    )
+
+    assert ("set_time_limits", [90, 90, 180, 90, 90, 90, 90]) in ssh.calls
+    assert coord.data["time_remaining"] == 6000
+
+
 async def test_override_end_gives_back_only_what_was_left(hass, fake_ssh):
     """Bug: ending the override sent '= today's limit' (whole day back)."""
     entry, ssh = await _setup(hass)

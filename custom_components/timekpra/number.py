@@ -100,9 +100,10 @@ class TimekpraDailyLimit(TimekpraEntity, NumberEntity):
         self.async_write_ha_state()
         await self.coordinator.async_mark_custom()
         # Re-aligned on the allowed days (Timekpr's positional format).
-        await self.coordinator.async_apply(
+        if await self.coordinator.async_apply(
             "set_time_limits", self.coordinator.timekpr_limits(limits)
-        )
+        ):
+            await self.coordinator.async_request_refresh()
 
 
 # ── Weekly limit ───────────────────────────────────────────────────

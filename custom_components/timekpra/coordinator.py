@@ -215,8 +215,8 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_apply(
         self, method: str, *args: Any, connected: bool = True
-    ) -> None:
-        """Execute a timekpra setter, queuing it if the machine is offline.
+    ) -> bool:
+        """Return whether the setter was applied, queuing it on failure.
 
         Only the latest call per method is kept (last-write-wins).
         ``target_user`` is prepended automatically. ``connected=False`` (the
@@ -228,12 +228,13 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not connected:
             _LOGGER.info("Machine offline - queuing %s for later", method)
             await self._queue(method, full_args)
-            return
+            return False
         try:
             async with self._write_lock:
                 await getattr(self.ssh, method)(*full_args)
             # Success – remove from queue if it was there
             await self._unqueue(method)
+            return True
         except TimekpraCommandError as err:
             # Reached the machine but the command failed (wrong sudo password,
             # missing NOPASSWD rule, or a timekpra error). Never treat this as
@@ -260,6 +261,7 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             _LOGGER.exception("Unexpected error running %s", method)
             await self._queue(method, full_args)
+        return False
 
     async def _apply_batch(self, commands: list[tuple]) -> None:
         """Send several setters over ONE connection, in order.
@@ -309,9 +311,9 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 break
             except TimekpraCommandError as err:
                 _LOGGER.error(
-                    "Queued command %s still failing, dropping it: %s", method, err
+                    "Queued command %s still failing, keeping it pending: %s",
+                    method, err,
                 )
-                flushed.append((method, args))
             except Exception:
                 _LOGGER.warning("Dropping bad queued command: %s", method)
                 flushed.append((method, args))
@@ -732,6 +734,7 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # One SSH connection for the whole refresh (flush + reads).
         async with self.ssh.session() as connected:
             if connected:
+                online = True
                 # 1. Try to flush any queued commands
                 await self._flush_pending()
 
@@ -739,20 +742,21 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     raw_config = await self.ssh.get_config(self.target_user)
                 except TimekpraCommandError as err:
-                    # The machine answered but sudo / cat failed (e.g. wrong
-                    # sudo password): say so instead of "offline" silently.
                     _LOGGER.warning("Cannot read the Timekpr config: %s", err)
-                except Exception:  # noqa: BLE001
-                    _LOGGER.debug("Cannot reach machine for config read")
+                except (OSError, asyncssh.Error) as err:
+                    online = False
+                    _LOGGER.debug("SSH connection lost reading Timekpr config: %s", err)
                 if not is_valid_config(raw_config):
                     raw_config = None
-                online = raw_config is not None
 
-                # 3. Time counters (best effort)
+                # The daemon can still report time when the config file
+                # cannot be read. The file-based fallback needs live limits.
                 if online:
-                    time_data = await self._async_read_time(
+                    config = (
                         process_config(raw_config, previous.get("daily_limits"))
+                        if raw_config is not None else None
                     )
+                    time_data = await self._async_read_time(config)
             elif self.ssh.auth_failed:
                 # Wrong password / key: retrying forever would only show
                 # "offline". Start Home Assistant's re-authentication flow.
@@ -815,10 +819,12 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return data
 
-    async def _async_read_time(self, config: dict[str, Any]) -> dict[str, Any]:
+    async def _async_read_time(
+        self, config: dict[str, Any] | None
+    ) -> dict[str, Any]:
         """Time spent / left from Timekpr itself (issue #3).
 
-        ``timekpra --userinfo`` gives Timekpr's own "time left today", which
+        The Timekpr CLI gives the daemon's own "time left today", which
         includes the manual bonus / penalty adjustments. The old computation
         (today's limit - time used) ignored them. Falls back to the control
         file (limit - *balance*) if the CLI is unavailable.
@@ -826,10 +832,10 @@ class TimekpraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             info = await self.ssh.get_user_info(self.target_user)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("timekpra --userinfo failed: %s", err)
+            _LOGGER.debug("Timekpr user info read failed: %s", err)
             info = None
         values = time_values_from_userinfo(info) if info else {}
-        if "time_remaining" in values:
+        if "time_remaining" in values or config is None:
             return values
         try:
             raw_time = await self.ssh.get_time_spent(self.target_user)

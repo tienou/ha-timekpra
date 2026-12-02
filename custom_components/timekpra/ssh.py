@@ -65,6 +65,11 @@ class TimekpraCommandError(Exception):
     failure must NOT be mistaken for success or for "machine offline".
     """
 
+    def __init__(self, returncode: int, stderr: str, stdout: str = "") -> None:
+        self.returncode = returncode
+        self.output = stderr or stdout
+        super().__init__(f"exit {returncode}: {self.output or 'no error output'}")
+
 
 class TimekpraSSH:
     """Handle SSH connections to the remote machine."""
@@ -227,10 +232,12 @@ class TimekpraSSH:
             if proc is not None:
                 proc.close()
             raise
-        if check and proc.returncode not in (0, None):
-            err = (stderr_data or "").strip()
+        returncode = proc.returncode
+        if returncode is None:
+            raise asyncssh.ConnectionLost("SSH command closed without an exit status")
+        if check and returncode != 0:
             raise TimekpraCommandError(
-                f"exit {proc.returncode}: {err or 'no error output'}"
+                returncode, stderr_data.strip(), stdout_data.strip()
             )
         return stdout_data or ""
 
@@ -379,19 +386,18 @@ class TimekpraSSH:
         # Try known paths first
         for template in candidates:
             path = template.format(user=safe_user)
-            # check=True + explicit "missing": a refused sudo (wrong password)
-            # now raises instead of looking like "file not found", which made
-            # an answering machine look offline and ran a filesystem search.
-            result = await self.execute(
-                self._sudo(
-                    f"sh -c 'if test -f {path}; then echo found; "
-                    "else echo missing; fi'"
-                ),
-                check=True,
-            )
-            if "found" in result.split():
-                _LOGGER.debug("Found file at known path: %s", path)
-                return path
+            # Run test directly so a sudoers rule restricted to test still
+            # works. A missing file returns 1 without any output.
+            try:
+                await self.execute(
+                    self._sudo(f"test -f {shlex.quote(path)}"), check=True
+                )
+            except TimekpraCommandError as err:
+                if err.returncode != 1 or err.output:
+                    raise
+                continue
+            _LOGGER.debug("Found file at known path: %s", path)
+            return path
         # Fallback: search the filesystem for the right extension and USE the
         # first match (previously the result was logged but discarded).
         suffix = "conf" if candidates[0].endswith(".conf") else "time"
@@ -415,7 +421,7 @@ class TimekpraSSH:
     async def get_config(self, user: str) -> dict[str, str] | None:
         """Read and parse timekpra config for a user.
 
-        Returns None (→ "offline / unknown") when the file can't be read:
+        Returns None when the file can't be read:
         a failed ``sudo cat`` used to yield an empty dict, which was then
         taken for a valid config full of defaults and saved as such.
         """
@@ -454,13 +460,21 @@ class TimekpraSSH:
         return self._parse_ini(output) or None
 
     async def get_user_info(self, user: str) -> dict[str, str] | None:
-        """Ask the Timekpr daemon for the user's state (``--userinfo``).
-
-        This is the authoritative source for the time left today: it includes
-        manual bonus / penalty adjustments, allowed hours and (when the user
-        is logged in) the live values ``ACTUAL_*``.
-        """
+        """Ask Timekpr for live time, falling back to its saved counters."""
         safe_user = _sanitize(user)
+        try:
+            output = await self.execute(
+                self._sudo(f"timekpra --userinfort '{safe_user}'"), check=True
+            )
+        except TimekpraCommandError:
+            # Older versions or a restricted sudoers rule may only allow
+            # --userinfo. Let SSH connection failures propagate.
+            pass
+        else:
+            info = parse_userinfo(output)
+            if "ACTUAL_TIME_LEFT_DAY" in info or "TIME_LEFT_DAY" in info:
+                return info
+
         output = await self.execute(
             self._sudo(f"timekpra --userinfo '{safe_user}'"), check=True
         )
